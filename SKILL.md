@@ -40,8 +40,10 @@ to edit first.
 - `pane` = `model` (`main.pjs`) | `output` (`index.html`). `main.pjs` is the
   Perchance DSL, **not** JavaScript — only `index.html` is `node --check`-able.
 - A collab key is a **credential**: never commit it, never paste it into a file.
-- Prefer `headed: true` for interactive work so the user can watch; don't minimize
-  the window.
+- Default to headless (omit `headed` / `headed: false`): faster, quieter, and no window to manage.
+  Escalate to `headed: true` only when a headless start is Cloudflare-blocked or the preview
+  won't boot — `perch_start`'s ladder already retries headed automatically on that failure.
+  When you do run headed, don't minimize the window (occlusion suspends rendering and skews probes).
 
 ## How to Run
 
