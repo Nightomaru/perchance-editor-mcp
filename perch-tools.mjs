@@ -210,12 +210,14 @@ export const TOOLS = [
   },
   {
     name: "perch_eval",
-    description: "Run a JS expression and return its value. Default frame is the running generator ('preview'); use frame:'editor' for the editor page.",
+    description: "Run a JS expression and return its value. Default frame is the running generator ('preview'); use frame:'editor' for the editor page. The expression sees an in-scope `arg` when one is passed (arg, or argFile read server-side — the way secrets reach a page without transiting the conversation).",
     inputSchema: {
       type: "object",
       properties: {
         js: { type: "string", description: "JS expression to evaluate" },
         frame: { ...FRAME, description: "Default preview" },
+        arg: { type: "string", description: "Optional value passed to the expression as the in-scope variable `arg`" },
+        argFile: { type: "string", description: "Absolute local path read server-side; the file's text becomes `arg`. Prefer over arg for anything sensitive — nothing transits the conversation" },
       },
       required: ["js"],
     },
@@ -392,15 +394,17 @@ export const TOOLS = [
   },
   {
     name: "perch_delete_src",
-    description: "Delete a file OR a whole folder from the generator's src/ via the editor's file tree (⋯ → 🗑️ delete → confirm). Folders are auto-detected from the tree (or force with folder:true) and delete every file under them in one operation. Staged in the editor store; the deletion goes public when the generator's owner saves. Pass the path, e.g. AGENTS.md, emoji/old.svg, or pixi-skills for the whole folder.",
+    description: "Delete one file/folder (path) or CHAIN-DELETE many (paths) from the generator's src/ via the editor's file tree (⋯ → 🗑️ delete → confirm). Folders are auto-detected from the tree (or force with folder:true) and delete every file under them in one operation. Staged in the editor store; the deletion goes public when the generator's owner saves. Pass the path, e.g. AGENTS.md, emoji/old.svg, or pixi-skills for the whole folder.",
     inputSchema: {
       type: "object",
       properties: {
-        path: { type: "string", description: "src path, e.g. AGENTS.md, emoji/old.svg, or a folder name like pixi-skills (deletes all children)" },
-        folder: { type: "boolean", description: "Force folder-delete semantics for this path (default: auto-detected from the file tree)" },
-        timeout: { type: "integer", description: "ms to wait for the row to disappear. Default 20000" },
+        path: { type: "string", description: "One src path, e.g. AGENTS.md, emoji/old.svg, or a folder name like pixi-skills (deletes all children)" },
+        paths: { type: "array", items: { type: "string" }, description: "Chain delete: delete several src paths in ONE call. The whole list is validated before any delete; stops at the first failure unless continueOnError. Max 50." },
+        folder: { type: "boolean", description: "Force folder-delete semantics for every path (default: auto-detected from the file tree)" },
+        timeout: { type: "integer", description: "ms to wait for the row to disappear, per path. Default 20000" },
+        continueOnError: { type: "boolean", description: "With paths: keep going after a failed path. Default false" },
       },
-      required: ["path"],
+      required: [],
     },
   },
   {
@@ -496,7 +500,7 @@ export const DISPATCH = {
   perch_stop: () => session.stop(),
   perch_navigate: (a) => session.navigate(a),
   perch_upload_src: (a) => session.uploadSrc(a),
-  perch_delete_src: (a) => session.deleteSrc(a),
+  perch_delete_src: (a) => (a && Array.isArray(a.paths) ? session.deleteSources(a) : session.deleteSrc(a)),
   perch_upload_file: (a) => publicUploader.upload(a),
   perch_delete_file: (a) => publicUploader.delete(a),
 };

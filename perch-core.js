@@ -905,12 +905,31 @@ class PerchSession {
   }
 
   // ---------------- preview: eval / refresh / console ----------------
-  async eval({ js, frame = 'preview' } = {}) {
+  async eval({ js, frame = 'preview', arg = undefined, argFile = null } = {}) {
     if (!this.page) throw new Error('call perch_start first');
     this._touch();
     const fr = await this._frame(frame);
+    // argFile: a local file read server-side whose text becomes the eval's in-scope `arg` — the
+    // path secrets take when they must reach a page without transiting the conversation (the same
+    // reason perch_write_file / perch_upload_src carry filePath). A file that fails to read is an
+    // error, never a silent empty arg: a key set from a missing file must not look like a blank one.
+    let evalArg = arg;
+    if (argFile) {
+      try { evalArg = fs.readFileSync(argFile, 'utf8'); }
+      catch (e) { return { ok: false, frame, error: 'argFile unreadable: ' + String((e && e.message) || e) }; }
+    }
     try {
-      const res = await evalMain(fr, js);
+      let res;
+      if (evalArg !== undefined) {
+        // Playwright binds `arg` only when the expression itself is a function, so the user's
+        // expression is wrapped in a real function (built in Node, stringified by Playwright): it
+        // runs with `arg` in scope, and a returned promise is awaited exactly as an unwrapped
+        // expression's would be.
+        const wrapped = new Function("arg", "return (" + js + ");");
+        res = await evalMain(fr, wrapped, evalArg);
+      } else {
+        res = await evalMain(fr, js);
+      }
       return { ok: true, frame, result: res };
     } catch (e) {
       return { ok: false, frame, error: String((e && e.message) || e).slice(0, 300) };
@@ -1746,48 +1765,6 @@ class PerchSession {
     }, { path, isFolder }).catch(() => isFolder ? [] : [path]);
     const r = await this._deleteSrcRow(ed, path, { timeout });
     if (!r.existed && !targetKeys.length) return { ok: false, error: 'src path not in the file tree: ' + path };
-    // store-level confirmation: the tree row can vanish while the room-synced
-    // store still lists the path (or lists a {deleted:true} tombstone, which
-    // counts as deleted). The registry settles a beat after the row disappears,
-    // so poll briefly. null = store not observable (older editor build).
-    // For a FOLDER, every key under path/ must be gone or tombstoned — the flat
-    // store has no bare folder key, so the children are the truth.
-    let storeConfirmed = null;
-    let childrenChecked = null;
-    const scT0 = Date.now();
-    while (Date.now() - scT0 < 6000) {
-      const st = await evalMain(ed, ({ path, isFolder }) => {
-        const w = window.srcState && window.srcState._internals && window.srcState._internals.working;
-        // tombstones ({deleted:true}) live in the room registry YMap
-        let ym = null;
-        try {
-          const share = window.yjsProvider && window.yjsProvider.doc && window.yjsProvider.doc.share;
-          ym = (share && share.get && share.get('___pendingSrc___')) || null;
-        } catch (err) { /* older editor without the registry */ }
-        const entryState = (key) => {
-          const e = w ? w[key] : null;
-          const y = ym && ym.get ? (ym.get(key) || null) : null;
-          if (!e && !y) return { present: false };
-          return { present: true, deleted: !!((y && y.deleted) || (e && e.deleted)) };
-        };
-        if (!isFolder) return entryState(path);
-        const prefix = path + '/';
-        const keys = new Set();
-        if (w) for (const k of Object.keys(w)) if (k.startsWith(prefix)) keys.add(k);
-        if (ym && ym.keys) { try { for (const k of ym.keys()) if (k.startsWith(prefix)) keys.add(k); } catch (e2) {} }
-        let live = 0;
-        for (const k of keys) { const s = entryState(k); if (s.present && !s.deleted) live++; }
-        const folderEntry = entryState(path);
-        const folderLive = folderEntry.present && !folderEntry.deleted;
-        return { present: live > 0 || folderLive, deleted: live === 0 && !folderLive, children: keys.size };
-      }, { path, isFolder }).catch(() => null);
-      if (st) {
-        storeConfirmed = !st.present || st.deleted === true;
-        if (isFolder) childrenChecked = st.children;
-        if (storeConfirmed) break;
-      }
-      await this.page.waitForTimeout(800);
-    }
     // Room-durable tombstones: write the platform's own {deleted:true} advert for
     // every target the UI flow did not tombstone (published-file deletes). Format
     // matches srcFiles.js roomSync publishes: {deleted, rev, tabId}; a receiving
@@ -1819,6 +1796,51 @@ class PerchSession {
         }, { keys: targetKeys }).catch(() => null);
       }
     }
+    // Store confirmation AFTER the tombstone: a PUBLISHED file is re-added to
+    // `working` by room sync during the local delete, and only the tombstone's
+    // doApplyRemote branch retires it. Checking first made every published-file
+    // delete report ok:false even though the final state was correct.
+    // store still lists the path (or lists a {deleted:true} tombstone, which
+    // counts as deleted). The registry settles a beat after the row disappears,
+    // so poll briefly. null = store not observable (older editor build).
+    // For a FOLDER, every key under path/ must be gone or tombstoned — the flat
+    // store has no bare folder key, so the children are the truth.
+    let storeConfirmed = null;
+    let childrenChecked = null;
+    const scT0 = Date.now();
+    while (Date.now() - scT0 < 2500) {
+      const st = await evalMain(ed, ({ path, isFolder }) => {
+        const w = window.srcState && window.srcState._internals && window.srcState._internals.working;
+        // tombstones ({deleted:true}) live in the room registry YMap
+        let ym = null;
+        try {
+          const share = window.yjsProvider && window.yjsProvider.doc && window.yjsProvider.doc.share;
+          ym = (share && share.get && share.get('___pendingSrc___')) || null;
+        } catch (err) { /* older editor without the registry */ }
+        const entryState = (key) => {
+          const e = w ? w[key] : null;
+          const y = ym && ym.get ? (ym.get(key) || null) : null;
+          if (!e && !y) return { present: false };
+          return { present: true, deleted: !!((y && y.deleted) || (e && e.deleted)) };
+        };
+        if (!isFolder) return entryState(path);
+        const prefix = path + '/';
+        const keys = new Set();
+        if (w) for (const k of Object.keys(w)) if (k.startsWith(prefix)) keys.add(k);
+        if (ym && ym.keys) { try { for (const k of ym.keys()) if (k.startsWith(prefix)) keys.add(k); } catch (e2) {} }
+        let live = 0;
+        for (const k of keys) { const s = entryState(k); if (s.present && !s.deleted) live++; }
+        const folderEntry = entryState(path);
+        const folderLive = folderEntry.present && !folderEntry.deleted;
+        return { present: live > 0 || folderLive, deleted: live === 0 && !folderLive, children: keys.size };
+      }, { path, isFolder }).catch(() => null);
+      if (st) {
+        storeConfirmed = !st.present || st.deleted === true;
+        if (isFolder) childrenChecked = st.children;
+        if (storeConfirmed) break;
+      }
+      await this.page.waitForTimeout(250);
+    }
     const roomOk = !targetKeys.length || !!(roomTombstones && roomTombstones.ok && roomTombstones.verified === true);
     const deleted = (!!r.deleted || !r.existed) && storeConfirmed !== false && roomOk;
     return {
@@ -1834,6 +1856,44 @@ class PerchSession {
           : (!roomOk ? 'local delete done but the room registry tombstones did not stick — the delete would not survive the owner save; retry' : undefined))
         : undefined),
       hint: deleted ? 'staged in the editor store AND tombstoned in the room registry; visitors see it once the generator owner saves' : undefined,
+    };
+  }
+
+  // Chain delete: one call, many src paths. The whole list is validated before
+  // touching the editor, then each path reuses deleteSrc so tombstones and store
+  // confirmation behave exactly as in the single-path flow. Stops on first failure
+  // unless continueOnError is set.
+  async deleteSources({ paths, folder = false, timeout = 20000, continueOnError = false } = {}) {
+    if (!this.page) throw new Error('call perch_start first');
+    if (!Array.isArray(paths) || paths.length === 0) return { ok: false, error: 'paths must be a non-empty array' };
+    if (paths.length > 50) return { ok: false, error: 'too many paths (max 50)' };
+    for (const p of paths) {
+      const bad = this._validSrcName(p);
+      if (bad) return { ok: false, error: 'invalid src path ' + JSON.stringify(p) + ': ' + bad };
+    }
+    this._touch();
+    const results = [];
+    let stoppedEarly = false;
+    for (const path of paths) {
+      let res;
+      try {
+        res = await this.deleteSrc({ path, timeout, folder });
+      } catch (e) {
+        res = { ok: false, path, error: String((e && e.message) || e) };
+      }
+      results.push(res);
+      if (!res.ok && !continueOnError) { stoppedEarly = true; break; }
+    }
+    const ok = results.length === paths.length && results.every(r => r.ok);
+    return {
+      ok,
+      requested: paths.length,
+      done: results.length,
+      deleted: results.filter(r => r.ok).length,
+      failed: results.filter(r => !r.ok).length,
+      stoppedEarly,
+      results,
+      hint: ok ? 'every path staged in the editor store and tombstoned in the room; public on owner save' : undefined,
     };
   }
 
@@ -1978,8 +2038,7 @@ class PerchSession {
         // classified instead of reporting an unverified landing
         if (!savedAt) savedAt = Date.now();
         else if (Date.now() - savedAt > 6000) break;
-      }
-      await this.page.waitForTimeout(800);
+      }      await this.page.waitForTimeout(800);
     }
     // integrity: what the room actually holds vs the exact bytes injected.
     // 'utf8-mangled' = the panel's text fallback stored the file through a
